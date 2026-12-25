@@ -9,7 +9,7 @@ description = "Shared API key vault and fault-tolerant requests to Gemini and Op
 requires-python = ">=3.9"
 dependencies = [
     "gemini-budget>=0.4",
-    "openai-budget>=0.2",
+    "openai-budget>=0.2.1",
 ]
 
 [project.optional-dependencies]
