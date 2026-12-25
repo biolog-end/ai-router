@@ -1,4 +1,5 @@
 import base64
+from types import SimpleNamespace
 import threading
 import unittest
 from unittest import mock
@@ -8,7 +9,7 @@ from helpers import (Clients, FakeGemini, FakeOpenAI, ai, daily_quota, gemini_er
 
 import gemini_budget as gb
 import openai_budget as ob
-from ai_router import keys, state
+from ai_router import keys, request, state
 
 
 class KeyVaultTests(unittest.TestCase):
@@ -182,6 +183,33 @@ class GenerateGeminiTests(unittest.TestCase):
         self.assertEqual(contents[0].parts[1].inline_data.data, b'png-bytes')
         self.assertEqual(fake.calls[0]['config'].response_json_schema, {'type': 'object'})
 
+    def test_media_part_fps_and_resolution(self):
+        fake = FakeGemini([gemini_response()])
+        video = base64.b64encode(b'mp4-bytes').decode()
+        image = base64.b64encode(b'jpg-bytes').decode()
+        self.run_with(Clients(**{'AIza-k1': fake, 'AIza-k2': fake}), model='gemini-3.6-flash',
+                      messages=[{'role': 'user', 'parts': [
+                          {'video_base64': video, 'mime_type': 'video/mp4', 'fps': 0.5,
+                           'media_resolution': 'low'},
+                          {'image_base64': image, 'mime_type': 'image/jpeg', 'fps': 2,
+                           'media_resolution': 'MEDIA_RESOLUTION_HIGH'},
+                          {'image_base64': image, 'mime_type': 'image/jpeg', 'media_resolution': 'huge'}]}],
+                      prompt='что это?')
+        video_part, image_part, plain_part = fake.calls[0]['contents'][0].parts[:3]
+        self.assertEqual(video_part.video_metadata.fps, 0.5)
+        self.assertEqual(video_part.media_resolution.level, 'MEDIA_RESOLUTION_LOW')
+        # fps бывает только у видео; неизвестный уровень не передаётся.
+        self.assertIsNone(image_part.video_metadata)
+        self.assertEqual(image_part.media_resolution.level, 'MEDIA_RESOLUTION_HIGH')
+        self.assertIsNone(plain_part.media_resolution)
+        self.assertEqual(plain_part.inline_data.data, b'jpg-bytes')
+
+        messages = request.normalize_messages([{'role': 'user', 'parts': [
+            {'image_base64': image, 'mime_type': 'image/jpeg', 'media_resolution': 'low'},
+            {'image_base64': image, 'mime_type': 'image/jpeg'}]}])
+        details = [item['detail'] for item in request.openai_input(messages, 'auto')[0]['content']]
+        self.assertEqual(details, ['low', 'auto'])
+
     def test_stop_event(self):
         stop = threading.Event()
         stop.set()
@@ -192,10 +220,12 @@ class GenerateGeminiTests(unittest.TestCase):
         with self.assertRaises(ai.NoKeysError):
             ai.generate('x', model='gpt-5.4-mini')
 
-    def test_retired_model(self):
-        with self.assertRaises(ai.RequestError) as caught:
-            ai.generate('x', model='gemini-2.0-flash')
-        self.assertIn('больше не поддерживается', caught.exception.message)
+    def test_retired_model_switches_to_replacement(self):
+        good = FakeGemini([gemini_response()])
+        result = self.run_with(Clients(**{'AIza-k1': good, 'AIza-k2': good}), prompt='x', model='gemini-2.0-flash')
+        self.assertEqual(result.model, 'gemini-3.6-flash')
+        self.assertEqual(router._models(None, ['gemini-1.5-flash', 'gemini-3.6-flash', 'o4-mini']),
+                         ['gemini-3.6-flash', 'gpt-5.4-mini'])
 
 
 class OpenAIAndChainTests(unittest.TestCase):
@@ -262,13 +292,14 @@ class OpenAIAndChainTests(unittest.TestCase):
             self.assertEqual(kwargs['prompt_cache_key'], 'chat-1')
             self.assertNotIn('tools', kwargs)
             self.assertTrue(any('top_k' in n for n in result.notes))
-            result = ai.generate('x', model='gpt-5-mini', temperature=0.3, thinking='high')
+            result = ai.generate('x', model='gpt-5.4-mini', temperature=0.3, thinking='high')
             _, kwargs = oa.calls[-1]
             self.assertNotIn('temperature', kwargs)
             self.assertEqual(kwargs['reasoning'], {'effort': 'high'})
-            ai.generate('x', model='gpt-5-mini', thinking=False, openai={'store': False})
+            result = ai.generate('x', model='gpt-5-mini', thinking=False, openai={'store': False})
             _, kwargs = oa.calls[-1]
-            self.assertEqual(kwargs['reasoning'], {'effort': 'minimal'})
+            self.assertEqual(result.model, 'gpt-5.4-mini')
+            self.assertEqual(kwargs['reasoning'], {'effort': 'none'})
             self.assertIs(kwargs['store'], False)
 
     def test_refusal_is_safety(self):
@@ -354,6 +385,67 @@ class LowLevelAndStreamTests(unittest.TestCase):
             events = list(ai.stream_call(request, model='gemini-3.6-flash'))
         self.assertEqual([e['type'] for e in events if e['type'] in ('delta', 'meta', 'done')], ['delta', 'meta', 'done'])
         self.assertEqual(events[-1]['result'].usage['input_tokens'], 3)
+
+
+class PriorityTests(unittest.TestCase):
+    """Per-(key, model) outcomes; calls records the order of attempts."""
+
+    def setUp(self):
+        reset_dirs()
+        self.k1 = keys.add('gemini', 'AIza-k1', label='Первый')
+        self.k2 = keys.add('gemini', 'AIza-k2', label='Второй')
+        self.calls = []
+
+    def clients(self, outcomes):
+        calls = self.calls
+
+        def client_for(provider, secret, timeout_s=None):
+            def generate(**kwargs):
+                calls.append((secret[-2:], kwargs['model']))
+                outcome = outcomes[(secret[-2:], kwargs['model'])]
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+            return SimpleNamespace(models=SimpleNamespace(generate_content=generate))
+        return client_for
+
+    def generate(self, outcomes, **kwargs):
+        with mock.patch.object(router, 'client_for', self.clients(outcomes)):
+            return ai.generate('x', chain=['gemini-3.8-flash', 'gemini-3.6-flash'], **kwargs)
+
+    def test_model_priority_walks_keys_before_models(self):
+        busy = gemini_error(503, message='overloaded', status='UNAVAILABLE')
+        result = self.generate({('k1', 'gemini-3.8-flash'): busy, ('k2', 'gemini-3.8-flash'): gemini_response('ok')},
+                               try_all_keys=True)
+        self.assertEqual((result.model, result.key_label), ('gemini-3.8-flash', 'Второй'))
+        self.assertEqual(self.calls, [('k1', 'gemini-3.8-flash'), ('k2', 'gemini-3.8-flash')])
+
+    def test_speed_priority_goes_down_the_chain_on_one_key(self):
+        busy = gemini_error(503, message='overloaded', status='UNAVAILABLE')
+        result = self.generate({('k1', 'gemini-3.8-flash'): busy, ('k1', 'gemini-3.6-flash'): gemini_response('ok')},
+                               priority='speed')
+        self.assertEqual((result.model, result.key_label), ('gemini-3.6-flash', 'Первый'))
+        self.assertEqual(result.position, 2)
+        self.assertEqual(self.calls, [('k1', 'gemini-3.8-flash'), ('k1', 'gemini-3.6-flash')])
+
+    def test_speed_priority_restarts_from_the_top_on_the_next_key(self):
+        busy = gemini_error(503, message='overloaded', status='UNAVAILABLE')
+        result = self.generate({('k1', 'gemini-3.8-flash'): busy, ('k1', 'gemini-3.6-flash'): busy,
+                                ('k2', 'gemini-3.8-flash'): gemini_response('ok')}, priority='speed')
+        self.assertEqual((result.model, result.key_label), ('gemini-3.8-flash', 'Второй'))
+        self.assertEqual(self.calls, [('k1', 'gemini-3.8-flash'), ('k1', 'gemini-3.6-flash'),
+                                      ('k2', 'gemini-3.8-flash')])
+
+    def test_speed_priority_all_fail(self):
+        busy = gemini_error(503, message='overloaded', status='UNAVAILABLE')
+        outcomes = {(key, model): busy for key in ('k1', 'k2') for model in ('gemini-3.8-flash', 'gemini-3.6-flash')}
+        with self.assertRaises(ai.AllFailedError):
+            self.generate(outcomes, priority='speed')
+        self.assertEqual(len(self.calls), 4)
+
+    def test_unknown_priority(self):
+        with self.assertRaises(ValueError):
+            ai.generate('x', priority='fast')
 
 
 class CatalogTests(unittest.TestCase):

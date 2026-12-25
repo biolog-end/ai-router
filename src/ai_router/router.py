@@ -85,6 +85,7 @@ class _Run:
     accept: Any = None
     streaming: bool = False
     pin_keys: dict = None
+    priority: str = 'model'
 
 
 # --------------------------------------------------------------------------
@@ -103,8 +104,9 @@ def client_for(provider, secret, timeout_s=DEFAULT_TIMEOUT_S):
             else:
                 from google import genai
                 from google.genai import types
+                # google-genai 3.x defaults to v1, which lacks TTS speechConfig, Live and Decisions.
                 client = genai.Client(api_key=secret, http_options=types.HttpOptions(
-                    timeout=int(float(timeout_s or DEFAULT_TIMEOUT_S) * 1000),
+                    api_version='v1beta', timeout=int(float(timeout_s or DEFAULT_TIMEOUT_S) * 1000),
                     retry_options=types.HttpRetryOptions(attempts=1)))
             _clients[cache_key] = client
         return client
@@ -132,13 +134,14 @@ def _scrub(text, secret):
 
 def _models(model, chain):
     if chain is True:
-        return catalog.default_chain()
-    if chain:
-        result = [catalog.canonical(m) for m in ([chain] if isinstance(chain, str) else chain) if catalog.canonical(m)]
-        if not result:
+        models = catalog.default_chain()
+    elif chain:
+        models = [catalog.canonical(m) for m in ([chain] if isinstance(chain, str) else chain) if catalog.canonical(m)]
+        if not models:
             raise ValueError('Цепочка моделей пуста.')
-        return result
-    return [catalog.canonical(model) or catalog.default_model('gemini')]
+    else:
+        models = [catalog.canonical(model) or catalog.default_model('gemini')]
+    return list(dict.fromkeys(catalog.resolve(m) for m in models))
 
 
 def _check_stop(run, model, provider, attempts):
@@ -184,8 +187,8 @@ def _blocker_text(blocker):
     return f"{blocker.get('reason') or KIND_LABELS.get(blocker.get('kind'), '')}{wait}"
 
 
-def _candidates(model, provider, run, tracked):
-    """(usable entries in order, blocked [(entry, blocker)])."""
+def _candidates(model, provider, run, tracked, only_key=None):
+    """(usable entries in order, blocked [(entry, blocker)]); only_key narrows both to one key."""
     entries = keys.entries(provider)
     key_id = (run.pin_keys or {}).get(model) or run.key_id
     if key_id:
@@ -222,6 +225,9 @@ def _candidates(model, provider, run, tracked):
     ordered = [entry for _, entry in usable]
     if run.prefer_key:
         ordered.sort(key=lambda entry: entry['id'] != run.prefer_key)
+    if only_key:
+        ordered = [entry for entry in ordered if entry['id'] == only_key]
+        blocked = [(entry, blocker) for entry, blocker in blocked if entry['id'] == only_key]
     return ordered, blocked
 
 
@@ -244,7 +250,7 @@ def _busy_error(model, provider, blocked, attempts):
 # One model, all its keys
 # --------------------------------------------------------------------------
 
-def _run_model(model, provider, position, total, perform, run, notes, attempts):
+def _run_model(model, provider, position, total, perform, run, notes, attempts, only_key=None):
     """Yields events; returns Result. Raises a RouterError when the model cannot answer."""
     retired = catalog.is_retired(model)
     if retired:
@@ -253,14 +259,14 @@ def _run_model(model, provider, position, total, perform, run, notes, attempts):
     if provider == 'openai':
         _openai_budget_check(model, run, notes)
     tracked = provider == 'gemini' and gb.has_free_quota(model)
-    usable, blocked = _candidates(model, provider, run, tracked)
+    usable, blocked = _candidates(model, provider, run, tracked, only_key)
     for entry, blocker in blocked:
         attempts.append(Attempt(model, provider, entry['id'], entry['label'], 'skipped', blocker.get('kind'),
                                 f"{entry['label']}: {_blocker_text(blocker)}", blocker.get('until')))
     if not usable:
         raise _busy_error(model, provider, blocked, [])
 
-    fast_failover = run.try_all_keys or not run.retry_server_errors
+    fast_failover = run.try_all_keys or not run.retry_server_errors or run.priority == 'speed'
     retry_delays = [] if fast_failover else list(SERVER_RETRY_DELAYS)
     model_attempts = []
     for entry in usable:
@@ -410,7 +416,77 @@ def _run_model(model, provider, position, total, perform, run, notes, attempts):
 
 
 def _execute(models, perform, run, notes):
-    """Yields events and finally {'type': 'done', 'result': Result}; raises a RouterError."""
+    """Yields events and finally {'type': 'done', 'result': Result}; raises a RouterError.
+
+    priority='model': the best model first on every key, a weaker one only when no key works.
+    priority='speed': one key goes down the whole chain before the next key starts over.
+    """
+    if run.priority == 'speed' and len(models) > 1:
+        return _execute_speed(models, perform, run, notes)
+    return _execute_model_first(models, perform, run, notes)
+
+
+def _key_order(provider, run):
+    """Ids of the enabled keys of a provider, least recently used first."""
+    entries = [entry for entry in keys.entries(provider) if entry.get('enabled', True)]
+    if run.key_id:
+        entries = [entry for entry in entries if entry['id'] == run.key_id]
+    snapshot = state.snapshot([keys.fingerprint(entry['key']) for entry in entries])
+    entries.sort(key=lambda entry: snapshot[keys.fingerprint(entry['key'])]['last_used'] or 0)
+    if run.prefer_key:
+        entries.sort(key=lambda entry: entry['id'] != run.prefer_key)
+    return [entry['id'] for entry in entries]
+
+
+def _execute_speed(models, perform, run, notes):
+    attempts, errors = [], []
+    total = len(models)
+    providers = [catalog.provider_for(model) for model in models]
+    order = {provider: _key_order(provider, run) for provider in set(providers)}
+    for provider in order:
+        if not order[provider]:
+            # Nothing to rotate: let the usual path explain why (no keys, all disabled, unknown key id).
+            yield from _execute_model_first(models, perform, run, notes)
+            return
+    dead = set()
+    for round_no in range(max(len(ids) for ids in order.values())):
+        for position, (model, provider) in enumerate(zip(models, providers), 1):
+            if model in dead or round_no >= len(order[provider]):
+                continue
+            yield _event('model', f'Модель {position}/{total}: {model}.', model=model, provider=provider,
+                         position=position, total=total)
+            emitted = False
+            try:
+                runner = _run_model(model, provider, position, total, perform, run, notes, attempts,
+                                    only_key=order[provider][round_no])
+                while True:
+                    try:
+                        event = next(runner)
+                    except StopIteration as stop:
+                        result = stop.value
+                        break
+                    emitted |= event.get('type') == 'delta'
+                    yield event
+                result.attempts = list(attempts)
+                yield {'type': 'done', 'result': result}
+                return
+            except StoppedError:
+                raise
+            except RouterError as exc:
+                exc.attempts = list(attempts)
+                if emitted:
+                    raise
+                if isinstance(exc, (SafetyError, EmptyResponseError, RequestError)):
+                    dead.add(model)
+                errors.append(exc)
+                yield _event('next_model', f'{model}: {exc.message} Иду к следующей модели.', model=model,
+                             provider=provider, kind=exc.kind)
+    waits = [error.retry_at for error in errors if error.retry_at]
+    raise AllFailedError('Все модели цепочки не сработали. ' + '; '.join(f'{e.model}: {e.message}' for e in errors),
+                         attempts=attempts, retry_at=min(waits) if waits else None, errors=errors)
+
+
+def _execute_model_first(models, perform, run, notes):
     attempts, errors = [], []
     total = len(models)
     for position, model in enumerate(models, 1):
@@ -470,8 +546,10 @@ def _stream(events, on_event):
 
 def _routing(kwargs, streaming=False):
     names = {'key_id', 'prefer_key', 'try_all_keys', 'retry_server_errors', 'allow_paid', 'strict_budget',
-             'stop_event', 'input_tokens', 'expected_output_tokens', 'timeout_s', 'accept'}
+             'stop_event', 'input_tokens', 'expected_output_tokens', 'timeout_s', 'accept', 'priority'}
     run = _Run(streaming=streaming, **{name: kwargs.pop(name) for name in list(kwargs) if name in names})
+    if run.priority not in ('model', 'speed'):
+        raise ValueError("priority: 'model' или 'speed'.")
     if run.timeout_s is None:
         run.timeout_s = DEFAULT_TIMEOUT_S
     return run
@@ -483,7 +561,7 @@ def call(fn, model=None, *, chain=None, on_event=None, **routing):
     fn builds the provider's request itself (ctx.provider / ctx.model say which one).
     Routing options: key_id, prefer_key, try_all_keys, retry_server_errors, allow_paid,
     strict_budget, stop_event, input_tokens, expected_output_tokens, timeout_s,
-    accept(response) -> bool. Returns Result (result.response is fn's return value).
+    priority ('model' | 'speed'), accept(response) -> bool. Returns Result (result.response is fn's return value).
     """
     run = _routing(routing)
     if routing:

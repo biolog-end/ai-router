@@ -11,9 +11,12 @@ from ._storage import file_lock, read_json, state_dir, write_json
 
 log = logging.getLogger('ai_router')
 
-DEFAULT_CHAIN = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gpt-5.4', 'gpt-5.4-mini']
+DEFAULT_CHAIN = ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gpt-5.4', 'gpt-5.4-mini']
 DEFAULT_TTS_CHAIN = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview',
                      'gemini-2.5-flash-preview-tts']
+# Background work (summaries, memory): the free GPT pools first, then Flash-Lite, whose quota chat does not need.
+DEFAULT_LIGHT_CHAIN = ['gpt-5.4', 'gpt-5.4-mini', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+DEFAULT_LIVE_MODEL = gb.DEFAULT_LIVE_MODEL
 LIVE_TTL_S = 600
 
 _live_lock = threading.Lock()
@@ -52,7 +55,17 @@ def models(provider=None, task='chat'):
 
 
 def is_retired(model):
-    return gb.is_retired(model) if provider_for(model) == 'gemini' else None
+    return (ob if provider_for(model) == 'openai' else gb).is_retired(model)
+
+
+def replacement(model):
+    """A working model to use instead of one the provider has removed, or None."""
+    return (ob if provider_for(model) == 'openai' else gb).replacement(model)
+
+
+def resolve(model):
+    """The model itself, or its replacement when the provider has removed it."""
+    return replacement(model) or canonical(model)
 
 
 def is_text_model(model):

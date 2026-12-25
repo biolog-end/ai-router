@@ -17,7 +17,7 @@ first, in this order:
 pip install git+https://github.com/biolog-end/gemini-budget.git
 pip install git+https://github.com/biolog-end/openai-budget.git
 pip install git+https://github.com/biolog-end/ai-router.git
-pip install google-genai openai        :: the SDKs ai_router drives
+pip install "google-genai>=3.2" openai        :: the SDKs ai_router drives
 ```
 
 For development, install editable copies of the three libraries:
@@ -89,7 +89,10 @@ result = ai.call(my_request, model="gpt-5.4", input_tokens=200)
   dropped and listed in `result.notes` (e.g. `top_k` for OpenAI, `reasoning` for
   non-reasoning models). Reasoning setting: `thinking=True/False/"low"/"medium"/"high"`
   or a token budget. Google Search via `search=True`. JSON mode via `json_mode=True` or
-  `json_schema=<pydantic.BaseModel | dict>`.
+  `json_schema=<pydantic.BaseModel | dict>`. A media part may carry `fps` (video frames per
+  second for Gemini; its default is 1) and `media_resolution` (`low`/`medium`/`high`/`ultra_high`:
+  Gemini tokens per image or frame - on 3.x an image is ~1070 tokens by default, ~270 at `low`;
+  OpenAI maps it onto image `detail`).
 - **Pauses are shared.** Gemini quota (minute/day/zero) is stored in `gemini_budget`
   per `(key, model)` and seen by every project of this user. Other pauses (whole-key
   rejections, OpenAI "no credits", OpenAI per-model quota) live in `~/.ai_router/state.json`.
@@ -154,16 +157,56 @@ ai.is_live_model("gemini-3.8-live")                       # True
 - `*-live-translate-*`, `*-transcribe-live` (audio only) and `*-extended-thinking` (does not
   answer text) raise `RequestError`.
 
+## Decisions API
+
+`gemini-decision-1` writes no text: in one pass it returns calibrated probabilities for
+closed questions about a shared input (text, images, audio, video, PDF). Free tier: 200 RPM,
+50K TPM, 10,000 RPD; up to 1000 questions per request, 262K context.
+
+```python
+result = ai.decide("<ник:Вова> Тика, а ты идёшь?", {
+    "asked": "Was Тика asked a question?",                   # a string is a yes/no question
+    "mood": {"type": "choice", "instructions": "Mood?",
+             "criteria": {"happy": "cheerful", "hurt": "offended"}},        # 2–255 options
+    "urgency": {"type": "score", "instructions": "How urgent is a reply?",
+                "criteria": ["not urgent", "today", "right now"]},          # ordered scale
+})
+result.data["asked"]    # {'type': 'noul', 'noul': 0.98, 'confidence': 0.98}  — noul = P(yes)
+result.data["mood"]     # {'type': 'choice', 'choice': 'happy', 'probabilities': {...}, 'confidence': ...}
+result.data["urgency"]  # {'type': 'score', 'score': 1.4, 'probabilities': {...}, 'legend': {...}, ...}
+```
+
+An image is a part `{"type": "image", "data": base64, "mime_type": "image/jpeg"}` (or `uri`)
+in a list input. Keys and quotas rotate as in `generate()`. A question the input cannot
+answer ("is someone waiting for a reply right now?") yields exactly 0.5 — ask about facts
+("was a question asked?"). Needs `google-genai` 3.2+.
+
 ## Default model chain
 
 The shared chain is used when a call passes `chain=True` without a list.
 
 ```python
-ai.default_chain()                                       # ['gemini-3.8-flash', ...]
+ai.default_chain()                                       # ['gemini-4-hydrogen', ...]
 ai.set_default_chain(["gemini-3.8-flash", "gpt-5.4-mini"])
 ```
 
 Edit it from the command line: `ai-router chain gemini-3.8-flash gpt-5.4-mini`.
+
+## Priority: model or speed
+
+With a chain and several keys, `priority` decides which way the router walks the grid.
+
+```python
+ai.generate("...", chain=True, priority="model")   # default: the best model on every key first
+ai.generate("...", chain=True, priority="speed")   # one key goes down the whole chain first
+```
+
+- `model`: the best model is tried on every key before a weaker one. Under load this can take
+  minutes, but the answer comes from the model you wanted.
+- `speed`: a model that fails on a key (503, quota, timeout) sends the router to the next model
+  **on the same key**. Only when every model failed on that key does the next key start from the
+  top of the chain. Server errors are not retried on the same key. Works in `generate`,
+  `decide`, `speak`; with a one-model chain it behaves like `model`.
 
 ## Command line
 

@@ -8,6 +8,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 DEFAULT_MINUTE_COOLDOWN_S = 60
 # Zero quota and missing access need a settings change, not retries every minute.
@@ -157,7 +158,7 @@ def _network_failure(exc):
     name = type(exc).__name__.lower()
     module = type(exc).__module__ or ''
     is_timeout = isinstance(exc, TimeoutError) or 'timeout' in name
-    if module.startswith(('httpx', 'httpcore', 'openai')) or isinstance(exc, (ConnectionError, TimeoutError)):
+    if module.startswith(('httpx', 'httpcore', 'openai', 'google.genai._gaos', 'google.genai._interactions')) or isinstance(exc, (ConnectionError, TimeoutError)):
         if is_timeout:
             return Failure('timeout', 'Провайдер не ответил до таймаута запроса.', raw=str(exc))
         if 'connect' in name or 'network' in name or 'transport' in name or 'protocol' in name \
@@ -182,6 +183,44 @@ def _is_genai_error(exc):
     except ImportError:
         return False
     return isinstance(exc, genai_errors.APIError)
+
+
+def _nextgen_error(exc):
+    """google-genai 3.x serves newer endpoints (decisions, interactions, live websocket)
+    through its own error classes with status_code/body or close_code/http_status; returns
+    an APIError-like view."""
+    module = type(exc).__module__ or ''
+    if not module.startswith(('google.genai._gaos', 'google.genai._interactions')):
+        return None
+    status_code = getattr(exc, 'status_code', None)
+    if status_code is None:
+        http_status = getattr(exc, 'http_status', None)
+        close_code = getattr(exc, 'close_code', None)
+        if http_status is not None:
+            try:
+                return SimpleNamespace(code=int(http_status), status=None, message=str(exc), details=None)
+            except (TypeError, ValueError):
+                return None
+        if close_code is not None:
+            try:
+                return SimpleNamespace(code=int(close_code), status=None, message=str(exc), details=str(exc))
+            except (TypeError, ValueError):
+                return None
+        return None
+    body = getattr(exc, 'body', None)
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = None
+    error = body.get('error') if isinstance(body, dict) and isinstance(body.get('error'), dict) else {}
+    try:
+        code = int(status_code)
+    except (TypeError, ValueError):
+        code = None
+    status = error.get('status') or (error.get('code') if isinstance(error.get('code'), str) else None)
+    return SimpleNamespace(code=code, status=status, message=error.get('message') or str(exc),
+                           details=body if isinstance(body, dict) else None)
 
 
 def gemini_error_items(exc):
@@ -301,6 +340,7 @@ def _looks_like_bad_key(code, message, reasons):
 
 
 def classify_gemini(exc, model, now=None):
+    exc = _nextgen_error(exc) or exc
     failure = _classify_gemini(exc, model, now)
     if failure is not None:
         items = gemini_error_items(exc)
@@ -311,7 +351,7 @@ def classify_gemini(exc, model, now=None):
 
 
 def _classify_gemini(exc, model, now=None):
-    if not _is_genai_error(exc):
+    if not (_is_genai_error(exc) or isinstance(exc, SimpleNamespace)):
         return None
     now = time.time() if now is None else now
     code = getattr(exc, 'code', None)

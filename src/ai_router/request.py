@@ -25,6 +25,9 @@ OPENAI_PLACEHOLDERS = {
 _DEFAULT_MIME = {'image_base64': 'image/jpeg', 'file_base64': 'application/pdf', 'audio_base64': 'audio/ogg',
                  'video_base64': 'video/mp4', 'image': 'image/jpeg', 'file': 'application/pdf',
                  'audio': 'audio/ogg', 'video': 'video/mp4'}
+MEDIA_RESOLUTIONS = ('LOW', 'MEDIUM', 'HIGH', 'ULTRA_HIGH')
+# OpenAI has only image detail: low is the cheap fixed price, the rest map onto auto/high.
+_OPENAI_DETAIL = {'LOW': 'low', 'MEDIUM': 'auto', 'HIGH': 'high', 'ULTRA_HIGH': 'high'}
 _ROLES = {'user': 'user', 'model': 'model', 'assistant': 'model', 'developer': 'developer', 'system': 'developer'}
 
 
@@ -96,7 +99,7 @@ def _part(raw):
         if raw.get(name) is not None:
             data, mime = _decode(raw[name], raw.get('mime_type'))
             return {'data': data, 'mime_type': mime or _DEFAULT_MIME.get(name, 'application/octet-stream'),
-                    'name': raw.get('name') or raw.get('filename')}
+                    'name': raw.get('name') or raw.get('filename'), **_media_options(raw)}
     inline = raw.get('inline_data')
     if isinstance(inline, dict) and inline.get('data') is not None:
         data, mime = _decode(inline['data'], inline.get('mime_type'))
@@ -108,8 +111,25 @@ def _part(raw):
             return {'data': data, 'mime_type': mime or 'image/jpeg'}
         return {'uri': url, 'mime_type': raw.get('mime_type') or 'image/jpeg'}
     if raw.get('uri'):
-        return {'uri': raw['uri'], 'mime_type': raw.get('mime_type') or 'application/octet-stream'}
+        return {'uri': raw['uri'], 'mime_type': raw.get('mime_type') or 'application/octet-stream',
+                **_media_options(raw)}
     return None
+
+
+def _media_options(raw):
+    """Optional media keys of a part: 'fps' (video frames per second) and
+    'media_resolution' ('low' | 'medium' | 'high' | 'ultra_high', image/video tokens)."""
+    options = {}
+    try:
+        fps = float(raw.get('fps') or 0)
+    except (TypeError, ValueError):
+        fps = 0
+    if fps > 0:
+        options['fps'] = fps
+    level = str(raw.get('media_resolution') or '').upper().removeprefix('MEDIA_RESOLUTION_')
+    if level in MEDIA_RESOLUTIONS:
+        options['media_resolution'] = level
+    return options
 
 
 def normalize_messages(messages, prompt=None):
@@ -171,6 +191,8 @@ def _level(thinking, style):
     level = str(thinking).upper()
     if level == 'MINIMAL' and style['off'] != 'MINIMAL':
         return style['off']
+    if level == 'XHIGH':
+        return style.get('max', 'HIGH')
     return level if level in ('MINIMAL', 'LOW', 'MEDIUM', 'HIGH') else 'HIGH'
 
 
@@ -192,13 +214,23 @@ def gemini_contents(messages):
         for part in message['parts']:
             if 'text' in part:
                 parts.append(types.Part.from_text(text=part['text']))
-            elif 'data' in part:
-                parts.append(types.Part.from_bytes(data=part['data'], mime_type=part['mime_type']))
-            elif 'uri' in part:
-                parts.append(types.Part.from_uri(file_uri=part['uri'], mime_type=part['mime_type']))
+            elif 'data' in part or 'uri' in part:
+                parts.append(_gemini_media_part(part, types))
         if parts:
             contents.append(types.Content(role='model' if message['role'] == 'model' else 'user', parts=parts))
     return contents
+
+
+def _gemini_media_part(part, types):
+    extra = {}
+    if part.get('fps') and str(part['mime_type']).startswith('video/'):
+        extra['video_metadata'] = types.VideoMetadata(fps=part['fps'])
+    if part.get('media_resolution'):
+        extra['media_resolution'] = types.PartMediaResolution(
+            level='MEDIA_RESOLUTION_' + part['media_resolution'])
+    if 'data' in part:
+        return types.Part(inline_data=types.Blob(data=part['data'], mime_type=part['mime_type']), **extra)
+    return types.Part(file_data=types.FileData(file_uri=part['uri'], mime_type=part['mime_type']), **extra)
 
 
 def gemini_config(model, options, notes):
@@ -358,13 +390,15 @@ def openai_input(messages, image_detail='auto'):
                 content.append({'type': 'input_text', 'text': part['text']})
             elif 'data' in part and mime.startswith('image/'):
                 encoded = base64.b64encode(part['data']).decode('ascii')
-                content.append({'type': 'input_image', 'detail': image_detail, 'image_url': f'data:{mime};base64,{encoded}'})
+                detail = _OPENAI_DETAIL.get(part.get('media_resolution'), image_detail)
+                content.append({'type': 'input_image', 'detail': detail, 'image_url': f'data:{mime};base64,{encoded}'})
             elif 'data' in part and mime == 'application/pdf':
                 encoded = base64.b64encode(part['data']).decode('ascii')
                 content.append({'type': 'input_file', 'filename': part.get('name') or 'document.pdf',
                                 'file_data': f'data:application/pdf;base64,{encoded}'})
             elif 'uri' in part and mime.startswith('image/') and str(part['uri']).startswith('http'):
-                content.append({'type': 'input_image', 'detail': image_detail, 'image_url': part['uri']})
+                detail = _OPENAI_DETAIL.get(part.get('media_resolution'), image_detail)
+                content.append({'type': 'input_image', 'detail': detail, 'image_url': part['uri']})
             else:
                 kind = 'audio' if mime.startswith('audio/') else 'video' if mime.startswith('video/') else 'other'
                 content.append({'type': 'input_text', 'text': OPENAI_PLACEHOLDERS[kind]})

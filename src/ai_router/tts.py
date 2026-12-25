@@ -18,12 +18,14 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import gemini_budget as gb
+
 from . import catalog, voices
 from .errors import EmptyResponseError, SafetyError
 from .request import SAFETY_FINISH_REASONS
 from .router import Result, _drive, _execute, _routing, _stream
 
-DEFAULT_TTS_MODEL = 'gemini-3.8-flash-tts'
+DEFAULT_TTS_MODEL = gb.DEFAULT_TTS_MODEL
 SAMPLE_RATE = 24000
 FORMATS = {'wav': 'audio/wav', 'pcm': 'audio/l16', 'mulaw': 'audio/mulaw', 'alaw': 'audio/alaw'}
 # generateContent takes the enum name, not the MIME type ("audio/l16" is a 400).

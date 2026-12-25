@@ -18,7 +18,7 @@
 pip install git+https://github.com/biolog-end/gemini-budget.git
 pip install git+https://github.com/biolog-end/openai-budget.git
 pip install git+https://github.com/biolog-end/ai-router.git
-pip install google-genai openai        :: SDK, которые дёргает ai_router
+pip install "google-genai>=3.2" openai        :: SDK, которые дёргает ai_router
 ```
 
 Для разработки — редактируемые копии трёх библиотек:
@@ -91,6 +91,9 @@ result = ai.call(my_request, model="gpt-5.4", input_tokens=200)
   `top_k` у OpenAI или `reasoning` у не-reasoning моделей). Размышления:
   `thinking=True/False/"low"/"medium"/"high"` или число токенов. Google Search —
   `search=True`. JSON — `json_mode=True` или `json_schema=<pydantic.BaseModel | dict>`.
+  У медиа-части могут быть `fps` (кадров в секунду видео для Gemini; по умолчанию у неё 1) и
+  `media_resolution` (`low`/`medium`/`high`/`ultra_high`: токены Gemini на картинку или кадр -
+  у 3.x картинка по умолчанию ~1070 токенов, на `low` ~270; у OpenAI становится `detail` картинки).
 - **Паузы общие.** Квоты Gemini (минута/день/ноль) живут в `gemini_budget` для пары
   (ключ, модель) и видны всем проектам пользователя. Остальные паузы (отклонённые ключи,
   «нет кредитов» OpenAI, пер-модельные OpenAI-кулдауны) — в `~/.ai_router/state.json`.
@@ -155,16 +158,56 @@ ai.is_live_model("gemini-3.8-live")                       # True
 - `*-live-translate-*`, `*-transcribe-live` (только звук) и `*-extended-thinking` (не отвечает
   на текст) дают `RequestError`.
 
+## Решения (Decisions API)
+
+`gemini-decision-1` не пишет текст: за один проход он возвращает вероятности ответов на
+закрытые вопросы об общем входе (текст, картинки, звук, видео, PDF). Бесплатно — 200 RPM,
+50K TPM, 10 000 RPD; до 1000 вопросов в одном запросе, контекст 262K.
+
+```python
+result = ai.decide("<ник:Вова> Тика, а ты идёшь?", {
+    "asked": "Тике задали вопрос?",                          # строка = вопрос да/нет
+    "mood": {"type": "choice", "instructions": "Настроение?",
+             "criteria": {"happy": "весёлое", "hurt": "обиженное"}},       # 2–255 вариантов
+    "urgency": {"type": "score", "instructions": "Насколько срочно ответить?",
+                "criteria": ["не срочно", "в течение дня", "немедленно"]},  # шкала по порядку
+})
+result.data["asked"]    # {'type': 'noul', 'noul': 0.98, 'confidence': 0.98}  — noul = P(да)
+result.data["mood"]     # {'type': 'choice', 'choice': 'happy', 'probabilities': {...}, 'confidence': ...}
+result.data["urgency"]  # {'type': 'score', 'score': 1.4, 'probabilities': {...}, 'legend': {...}, ...}
+```
+
+Картинка — часть `{"type": "image", "data": base64, "mime_type": "image/jpeg"}` (или `uri`)
+в списке-входе. Ключи и квоты перебираются как в `generate()`. Вопрос, на который из входа
+не ответить («ждёт ли ответа прямо сейчас?»), даёт ровно 0.5 — спрашивайте о фактах
+(«задали ли вопрос?»). Нужен `google-genai` 3.2+.
+
 ## Цепочка моделей по умолчанию
 
 Общая цепочка применяется, когда вызов передал `chain=True` без списка.
 
 ```python
-ai.default_chain()                                       # ['gemini-3.8-flash', ...]
+ai.default_chain()                                       # ['gemini-4-hydrogen', ...]
 ai.set_default_chain(["gemini-3.8-flash", "gpt-5.4-mini"])
 ```
 
 Из командной строки: `ai-router chain gemini-3.8-flash gpt-5.4-mini`.
+
+## Приоритет: модель или скорость
+
+Если есть цепочка и несколько ключей, `priority` задаёт, как роутер ходит по сетке «модели × ключи».
+
+```python
+ai.generate("...", chain=True, priority="model")   # по умолчанию: лучшая модель на всех ключах, потом слабее
+ai.generate("...", chain=True, priority="speed")   # один ключ проходит всю цепочку, потом следующий ключ
+```
+
+- `model`: лучшая модель сначала пробуется на каждом ключе и только потом идёт более слабая. Под
+  нагрузкой это может занять минуты, зато ответ даёт нужная модель.
+- `speed`: если модель на ключе не ответила (503, квота, таймаут), роутер идёт к следующей модели
+  **по тому же ключу**. Когда на ключе не ответила ни одна модель, следующий ключ проходит цепочку
+  снова сверху. Ошибки сервера на том же ключе не повторяются. Работает в `generate`, `decide`,
+  `speak`; с цепочкой из одной модели ведёт себя как `model`.
 
 ## Командная строка
 

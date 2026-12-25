@@ -13,6 +13,7 @@ from helpers import (HANG, Clients, FakeGemini, FakeLive, ai, gemini_response, l
                      reset_dirs, router)
 
 import gemini_budget as gb
+from google.genai import types
 from ai_router import errors, keys, live
 
 QUOTA = 'You exceeded your current quota, please check your plan and billing details.'
@@ -229,14 +230,91 @@ class _TurnByTurnLive:
                 yield message
 
         async def send_realtime_input(**kwargs):
-            pass
+            self.realtime_inputs.append(kwargs)
 
-        yield SimpleNamespace(receive=receive, send_realtime_input=send_realtime_input)
+        async def send_tool_response(function_responses):
+            self.tool_responses.append(function_responses)
+
+        yield SimpleNamespace(receive=receive, send_realtime_input=send_realtime_input,
+                              send_tool_response=send_tool_response)
+
+    tool_responses = None
+    realtime_inputs = None
+
+
+class _FakeInteractionsClient:
+    """Fake client.aio.interactions supporting create() and multi-connection connect()."""
+
+    def __init__(self, connections_events):
+        # list of lists: one script per connect() call (allows testing requires_reconnection)
+        self.connections_events = [list(ev) for ev in connections_events]
+        self.created = []
+        self.connected_ids = []
+        self.sent = []
+        self.cancelled = 0
+        self.completed = 0
+        self.aio = SimpleNamespace(interactions=SimpleNamespace(
+            create=self._create,
+            connect=self._connect,
+        ))
+
+    async def _create(self, **kwargs):
+        self.created.append(kwargs)
+        return SimpleNamespace(id='int_duplex_42')
+
+    @contextlib.asynccontextmanager
+    async def _connect(self, interaction_id, **kwargs):
+        self.connected_ids.append(interaction_id)
+        script = self.connections_events.pop(0) if self.connections_events else []
+
+        async def send(payload):
+            self.sent.append(payload)
+
+        async def receive():
+            for ev in script:
+                if isinstance(ev, (int, float)):
+                    await asyncio.sleep(ev)
+                else:
+                    await asyncio.sleep(0)
+                    yield ev
+
+        async def cancel():
+            self.cancelled += 1
+
+        async def complete():
+            self.completed += 1
+
+        yield SimpleNamespace(send=send, receive=receive, cancel=cancel, complete=complete)
 
 
 class StreamSessionTests(unittest.TestCase):
+    def test_tool_call_event_and_response(self):
+        call = types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[
+            types.FunctionCall(id='c1', name='hang_up', args={})]))
+        fake = _TurnByTurnLive([[call] + live_messages('Пока.')])
+        fake.tool_responses = []
+        fake.realtime_inputs = []
+        session = live.StreamSession(fake, 'gemini-3.8-live', None, idle_s=2)
+        session.start()
+        calls = []
+        try:
+            for event in session.events():
+                if event['type'] == 'tool_call':
+                    calls = event['calls']
+                    session.send_tool_response('c1', 'hang_up', {'result': 'ok'})
+                if event['type'] in ('closed', 'error', 'turn_complete'):
+                    break
+            deadline = time.time() + 2
+            while not fake.tool_responses and time.time() < deadline:
+                time.sleep(0.05)
+        finally:
+            session.close()
+        self.assertEqual(calls, [{'id': 'c1', 'name': 'hang_up', 'args': {}}])
+        self.assertEqual(fake.tool_responses, [[{'id': 'c1', 'name': 'hang_up', 'response': {'result': 'ok'}}]])
+
     def test_session_survives_turn_complete(self):
         fake = _TurnByTurnLive([live_messages('Алло?'), live_messages('Да, слышу.')])
+        fake.realtime_inputs = []
         session = live.StreamSession(fake, 'gemini-3.8-live', None, idle_s=2)
         session.start()
         texts = []
@@ -249,6 +327,158 @@ class StreamSessionTests(unittest.TestCase):
         finally:
             session.close()
         self.assertEqual(texts, ['Алло?', 'Да, слышу.'])
+
+    def test_bidi_send_video(self):
+        fake = _TurnByTurnLive([live_messages('Вижу кота!')])
+        fake.realtime_inputs = []
+        session = live.StreamSession(fake, 'gemini-4-live', None, idle_s=2)
+        session.start()
+        session.send_video(b'\xff\xd8fake-jpeg', mime_type='image/jpeg', stream_id='camera')
+        try:
+            deadline = time.time() + 2
+            while not any('video' in x for x in fake.realtime_inputs) and time.time() < deadline:
+                time.sleep(0.02)
+        finally:
+            session.close()
+        videos = [x['video'] for x in fake.realtime_inputs if 'video' in x]
+        self.assertEqual(videos, [{'data': b'\xff\xd8fake-jpeg', 'mime_type': 'image/jpeg'}])
+
+
+class DuplexInteractionsTests(unittest.TestCase):
+    def test_is_duplex_model_and_stream_config(self):
+        self.assertTrue(ai.is_duplex_model('gemini-live-duplex-1'))
+        self.assertTrue(ai.is_duplex_model('models/gemini-live-duplex-1'))
+        self.assertTrue(ai.is_live_model('gemini-live-duplex-1'))
+        self.assertFalse(ai.is_duplex_model('gemini-4-live'))
+        self.assertFalse(ai.is_duplex_model('gemini-live-1'))
+
+        tool = types.Tool(function_declarations=[types.FunctionDeclaration(
+            name='hang_up', description='Положить трубку.')])
+        cfg = ai.live_stream_config(
+            'gemini-live-duplex-1',
+            system='Ты друг.',
+            voice='fola',
+            temperature=0.6,
+            thinking_level='low',
+            proactive_audio=True,
+            proactive_video=True,
+            tools=[tool],
+        )
+        self.assertIsInstance(cfg, dict)
+        self.assertEqual(cfg['model'], 'gemini-live-duplex-1')
+        self.assertFalse(cfg['store'])
+        self.assertEqual(cfg['system_instruction'], 'Ты друг.')
+        gen = cfg['generation_config']
+        self.assertEqual(gen['audio_config']['input_stream'], 'audio/pcm;rate=16000')
+        self.assertEqual(gen['speech_config'], [{'voice': 'fola'}])
+        self.assertEqual(gen['thinking_level'], 'low')
+        self.assertEqual(gen['temperature'], 0.6)
+        self.assertEqual(gen['proactivity_config'], {'proactive_audio': True, 'proactive_video': True})
+        self.assertEqual(cfg['tools'], [{'type': 'function', 'name': 'hang_up', 'description': 'Положить трубку.'}])
+
+        # minimal is rejected by Duplex 1 and must not be sent.
+        cfg_min = ai.live_stream_config('gemini-live-duplex-1', thinking_level='minimal')
+        self.assertNotIn('thinking_level', cfg_min['generation_config'])
+
+    def test_duplex_audio_video_transcript_and_tool_call(self):
+        pcm_out = b'\x10\x00' * 120
+        script = [
+            0.05,
+            {'event_type': 'interaction.connected'},
+            {'event_type': 'output.transcript.start', 'transcript_id': 'u1', 'source': 'user'},
+            {'event_type': 'output.transcript.delta', 'transcript_id': 'u1', 'text': 'черновик', 'transcription_type': 'interim'},
+            {'event_type': 'output.transcript.delta', 'transcript_id': 'u1', 'text': 'Привет!', 'transcription_type': 'final'},
+            {'event_type': 'output.transcript.stop', 'transcript_id': 'u1'},
+            {'event_type': 'output.audio.start', 'stream_id': 'a1', 'mime_type': 'audio/pcm;rate=24000'},
+            {'event_type': 'output.audio.append', 'stream_id': 'a1', 'data': base64.b64encode(pcm_out).decode('ascii')},
+            {'event_type': 'output.transcript.start', 'transcript_id': 'm1', 'source': 'model'},
+            {'event_type': 'output.transcript.delta', 'transcript_id': 'm1', 'text': 'Вижу тебя!', 'transcription_type': 'final'},
+            {'event_type': 'output.interrupted'},
+            {'event_type': 'output.audio.stop', 'stream_id': 'a1'},
+            {'event_type': 'function_call', 'call_id': 'fc_1', 'name': 'hang_up', 'arguments': {'reason': 'bye'}},
+            0.05,
+            {'event_type': 'interaction.completed'},
+        ]
+        fake = _FakeInteractionsClient([script])
+        cfg = ai.live_stream_config('gemini-live-duplex-1', system='Ты кот', voice='Puck')
+        session = live.StreamSession(fake, 'gemini-live-duplex-1', cfg, idle_s=3, keepalive_s=0)
+        self.assertEqual(session.protocol, 'interactions')
+        self.assertTrue(session.is_duplex)
+        self.assertFalse(session.supports_text_input)
+        session.start()
+        session.send_text('не должно уйти')
+        session.send_audio(b'\x01\x02' * 160, sample_rate=16000)
+        session.send_video(b'\xff\xd8cam1', mime_type='image/jpeg', stream_id='camera')
+
+        received = []
+        try:
+            for ev in session.events():
+                received.append(ev)
+                if ev['type'] == 'tool_call':
+                    session.send_tool_response('fc_1', 'hang_up', {'ok': True})
+                if ev['type'] == 'closed':
+                    break
+        finally:
+            session.close()
+
+        self.assertEqual(session.interaction_id, 'int_duplex_42')
+        self.assertEqual(len(fake.created), 1)
+        self.assertFalse(fake.created[0]['store'])
+        self.assertEqual(fake.created[0]['api_version'], 'v1beta')
+        sent_types = [p['event_type'] for p in fake.sent]
+        self.assertIn('input.audio.append', sent_types)
+        self.assertIn('input.video.append', sent_types)
+        self.assertNotIn('input', sent_types)
+        video_ev = next(p for p in fake.sent if p['event_type'] == 'input.video.append')
+        self.assertEqual(video_ev['stream_id'], 'camera')
+        self.assertEqual(video_ev['mime_type'], 'image/jpeg')
+        self.assertEqual(base64.b64decode(video_ev['data']), b'\xff\xd8cam1')
+
+        texts = [(e['role'], e['text']) for e in received if e['type'] == 'text']
+        self.assertEqual(texts, [('user', 'Привет!'), ('assistant', 'Вижу тебя!')])
+        audios = [e for e in received if e['type'] == 'audio']
+        self.assertEqual(len(audios), 1)
+        self.assertEqual(audios[0]['data'], pcm_out)
+        self.assertEqual(audios[0]['sample_rate'], 24000)
+        self.assertTrue(any(e['type'] == 'interrupted' for e in received))
+        self.assertTrue(any(e['type'] == 'turn_complete' for e in received))
+        tool_ev = next(e for e in received if e['type'] == 'tool_call')
+        self.assertEqual(tool_ev['calls'], [{'id': 'fc_1', 'name': 'hang_up', 'args': {'reason': 'bye'}}])
+
+    def test_duplex_reconnects_transparently_on_requires_reconnection(self):
+        leg1 = [
+            {'event_type': 'output.transcript.start', 'transcript_id': 'm1', 'source': 'model'},
+            {'event_type': 'output.transcript.delta', 'transcript_id': 'm1', 'text': 'Часть 1. ', 'transcription_type': 'final'},
+            {'event_type': 'interaction.requires_reconnection'},
+        ]
+        leg2 = [
+            {'event_type': 'output.transcript.delta', 'transcript_id': 'm1', 'text': 'Часть 2.', 'transcription_type': 'final'},
+            {'event_type': 'interaction.completed'},
+        ]
+        fake = _FakeInteractionsClient([leg1, leg2])
+        cfg = ai.live_stream_config('gemini-live-duplex-1', system='Тест')
+        session = live.StreamSession(fake, 'gemini-live-duplex-1', cfg, idle_s=3, keepalive_s=0)
+        session.start()
+        texts = []
+        try:
+            for ev in session.events():
+                if ev['type'] == 'text':
+                    texts.append(ev['text'])
+                if ev['type'] == 'closed':
+                    break
+        finally:
+            session.close()
+        self.assertEqual(fake.connected_ids, ['int_duplex_42', 'int_duplex_42'])
+        self.assertEqual(''.join(texts), 'Часть 1. Часть 2.')
+
+    def test_websocket_error_classification(self):
+        from google.genai._interactions_errors import APIWebSocketError
+        quota_ws = APIWebSocketError('quota exceeded', close_code=1011)
+        f1 = errors.classify_gemini(quota_ws, 'gemini-live-duplex-1', now=1000)
+        self.assertEqual(f1.kind, 'quota')
+        http_429 = APIWebSocketError('too many requests', http_status=429)
+        f2 = errors.classify_gemini(http_429, 'gemini-live-duplex-1', now=1000)
+        self.assertEqual(f2.kind, 'quota')
 
 
 if __name__ == '__main__':
